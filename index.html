@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Resistor Identificador</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#4f46e5">
+  <style>
+    :root{--bg:#f7f7fb;--card:#fff;--accent:#4f46e5}
+    body{font-family:Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; margin:0; padding:18px; background:var(--bg); color:#111; display:flex; flex-direction:column; align-items:center;}
+    header{width:100%; max-width:900px; text-align:center; margin-bottom:12px;}
+    h1{margin:6px 0;}
+    #app{width:100%; max-width:900px; background:var(--card); padding:12px; border-radius:12px; box-shadow:0 6px 18px rgba(12,12,15,0.06);}
+    video, canvas { width:100%; height:auto; border-radius:8px; background:#000; display:block; }
+    #controls{display:flex; gap:8px; margin-top:8px; align-items:center; flex-wrap:wrap;}
+    button{background:var(--accent); color:#fff; border:none; padding:8px 12px; border-radius:8px; cursor:pointer;}
+    button.secondary{background:#666;}
+    #result{margin-top:10px; font-weight:700; padding:8px; border-radius:8px; background:#f3f4ff;}
+    small{color:#444}
+    footer{margin-top:12px; font-size:12px; color:#666;}
+    .hint{font-size:13px; color:#333; margin-top:6px;}
+  </style>
+</head>
+<body>
+<header>
+  <h1>Identificador de Resistencias</h1>
+  <div><small>Apunta la cámara y pulsa "Analizar". Mejor fondo neutro y buena iluminación.</small></div>
+</header>
+
+<main id="app">
+  <video id="video" autoplay playsinline></video>
+  <canvas id="canvasOut"></canvas>
+
+  <div id="controls">
+    <button id="startBtn">Iniciar cámara</button>
+    <button id="snapBtn">Analizar frame</button>
+    <button id="downloadBtn" class="secondary">Descargar foto</button>
+    <label style="display:flex;align-items:center;gap:6px;">
+      <input id="auto" type="checkbox"> Auto 1s
+    </label>
+  </div>
+
+  <div id="result">Resultado: —</div>
+  <div class="hint" id="hint">Coloca la resistencia sobre un fondo neutro, buena iluminación, y procura orientarla horizontalmente.</div>
+</main>
+
+<footer>
+  <div>Preparado para GitHub Pages • PWA-ready</div>
+</footer>
+
+<!-- OpenCV.js -->
+<script async src="https://docs.opencv.org/4.x/opencv.js" onload="onOpenCvReady();"></script>
+
+<script>
+/* ------------------------------
+  Configuracion y utilidades
+   ------------------------------ */
+const COLOR_MAP = [
+  {name:'negro',    digit:0,  hsvLow:[0,0,0],      hsvHigh:[180,255,60]},
+  {name:'marron',   digit:1,  hsvLow:[6,50,20],    hsvHigh:[20,255,120]},
+  {name:'rojo',     digit:2,  hsvLow:[0,120,50],   hsvHigh:[10,255,255]},
+  {name:'naranja',  digit:3,  hsvLow:[10,120,100], hsvHigh:[25,255,255]},
+  {name:'amarillo', digit:4,  hsvLow:[25,90,100],  hsvHigh:[40,255,255]},
+  {name:'verde',    digit:5,  hsvLow:[40,60,60],   hsvHigh:[90,255,255]},
+  {name:'azul',     digit:6,  hsvLow:[90,80,40],   hsvHigh:[130,255,255]},
+  {name:'violeta',  digit:7,  hsvLow:[130,60,40],  hsvHigh:[160,255,255]},
+  {name:'gris',     digit:8,  hsvLow:[0,0,60],     hsvHigh:[180,30,180]},
+  {name:'blanco',   digit:9,  hsvLow:[0,0,180],    hsvHigh:[180,20,255]},
+  {name:'oro',      digit:null,hsvLow:[10,20,100],  hsvHigh:[30,255,200]},
+  {name:'plata',    digit:null,hsvLow:[0,0,100],    hsvHigh:[180,40,200]}
+];
+
+const video = document.getElementById('video');
+const canvasOut = document.getElementById('canvasOut');
+const ctxOut = canvasOut.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const snapBtn = document.getElementById('snapBtn');
+const resultDiv = document.getElementById('result');
+const hintDiv = document.getElementById('hint');
+const autoChk = document.getElementById('auto');
+const downloadBtn = document.getElementById('downloadBtn');
+
+let streaming=false, stream=null, autoInterval=null;
+
+/* ------------------------------
+  Cámara: iniciar / detener
+   ------------------------------ */
+startBtn.addEventListener('click', async ()=>{
+  if (streaming) {
+    stopCamera();
+    startBtn.textContent = 'Iniciar cámara';
+  } else {
+    await startCamera();
+    startBtn.textContent = 'Detener cámara';
+  }
+});
+
+async function startCamera(){
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:1280, height:720}, audio:false});
+    video.srcObject = stream;
+    await video.play();
+    streaming = true;
+    // ajustar canvas al tamaño del video
+    canvasOut.width = video.videoWidth || 640;
+    canvasOut.height = video.videoHeight || 480;
+  } catch(e){
+    alert('Error accediendo a la cámara: ' + e.message);
+  }
+}
+
+function stopCamera(){
+  if (stream) stream.getTracks().forEach(t=>t.stop());
+  streaming=false;
+}
+
+/* ------------------------------
+  OpenCV listo
+   ------------------------------ */
+function onOpenCvReady(){
+  console.log('OpenCV cargado');
+  hintDiv.textContent += ' • OpenCV.js listo';
+}
+
+/* ------------------------------
+  Helpers color y formato
+   ------------------------------ */
+function hsvMatch(h,s,v){
+  for (let c of COLOR_MAP){
+    let [hl,sl,vl] = c.hsvLow, [hh,sh,vh] = c.hsvHigh;
+    if (h >= hl && h <= hh && s >= sl && s <= sh && v >= vl && v <= vh) return c.name;
+  }
+  return 'desconocido';
+}
+function colorToDigit(name){
+  let f = COLOR_MAP.find(c=>c.name === name);
+  return f ? f.digit : null;
+}
+function formatOhm(ohm){
+  if (ohm >= 1e6) return (ohm/1e6).toFixed(2)+' MΩ';
+  if (ohm >= 1e3) return (ohm/1e3).toFixed(2)+' kΩ';
+  return ohm + ' Ω';
+}
+
+/* ------------------------------
+  Analizar frame (pipeline)
+   ------------------------------ */
+snapBtn.addEventListener('click', analyzeFrame);
+autoChk.addEventListener('change', ()=>{
+  if (autoChk.checked) autoInterval = setInterval(analyzeFrame, 1000);
+  else { clearInterval(autoInterval); autoInterval = null; }
+});
+downloadBtn.addEventListener('click', ()=>{
+  const data = canvasOut.toDataURL('image/png');
+  const a = document.createElement('a');
+  a.href = data;
+  a.download = 'resistor_capture.png';
+  a.click();
+});
+
+async function analyzeFrame(){
+  if (!streaming) { alert('Primero inicia la cámara'); return; }
+  // dibujar frame actual
+  ctxOut.drawImage(video, 0, 0, canvasOut.width, canvasOut.height);
+  // leer a mat
+  let src = cv.imread(canvasOut);
+  let original = src.clone();
+
+  // PRE: gris, blur, bordes
+  let gray = new cv.Mat(); cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+  cv.GaussianBlur(gray, gray, new cv.Size(5,5), 0);
+  let edges = new cv.Mat();
+  cv.Canny(gray, edges, 50, 150);
+
+  // contornos
+  let contours = new cv.MatVector();
+  let hierarchy = new cv.Mat();
+  cv.findContours(edges, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+  let bestRect = null;
+  for (let i=0;i<contours.size();i++){
+    let cnt = contours.get(i);
+    let area = cv.contourArea(cnt);
+    if (area < 500) { cnt.delete(); continue; }
+    let rect = cv.minAreaRect(cnt);
+    let w = rect.size.width, h = rect.size.height;
+    let aspect = Math.max(w,h) / (Math.min(w,h)+1e-6);
+    if (aspect > 2.0 && area > 800) {
+      if (!bestRect || area > bestRect.area) {
+        bestRect = {rect:rect, area:area};
+      }
+    }
+    cnt.delete();
+  }
+
+  let resultText = 'No se detectó resistencia';
+  if (bestRect){
+    let r = bestRect.rect;
+    let center = r.center;
+    let size = r.size;
+    let angle = r.angle;
+    let width = Math.max(size.width,1), height = Math.max(size.height,1);
+    if (height > width) { angle += 90; let tmp = width; width = height; height = tmp; }
+
+    let M = cv.getRotationMatrix2D(center, angle, 1.0);
+    let rotated = new cv.Mat();
+    let dsize = new cv.Size(src.cols, src.rows);
+    cv.warpAffine(src, rotated, M, dsize, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
+
+    let pad = 10;
+    let x = Math.max(0, Math.round(center.x - width/2 - pad));
+    let y = Math.max(0, Math.round(center.y - height/2 - pad));
+    let wCrop = Math.min(rotated.cols - x, Math.round(width + 2*pad));
+    let hCrop = Math.min(rotated.rows - y, Math.round(height + 2*pad));
+    let roi = rotated.roi(new cv.Rect(x,y,wCrop,hCrop));
+
+    // dibujar rect (en coordenadas de la imagen original)
+    cv.rectangle(src, new cv.Point(x,y), new cv.Point(x+wCrop,y+hCrop), [0,255,0,255], 2);
+
+    // convertir ROI a HSV
+    let roiHSV = new cv.Mat();
+    cv.cvtColor(roi, roiHSV, cv.COLOR_RGBA2RGB);
+    cv.cvtColor(roiHSV, roiHSV, cv.COLOR_RGB2HSV);
+
+    // muestreo en la fila central
+    let midRow = Math.floor(roiHSV.rows/2);
+    let samples = [];
+    for (let cx2=0; cx2<roiHSV.cols; cx2++){
+      let pix = roiHSV.ucharPtr(midRow, cx2); // H,S,V
+      samples.push([pix[0], pix[1], pix[2]]);
+    }
+
+    // suavizado 1D
+    const smooth1D = (arr, k=3) => {
+      let out = new Array(arr.length);
+      for (let i=0;i<arr.length;i++){
+        let sum=[0,0,0], cnt=0;
+        for (let j=Math.max(0,i-k); j<=Math.min(arr.length-1,i+k); j++){
+          sum[0]+=arr[j][0]; sum[1]+=arr[j][1]; sum[2]+=arr[j][2]; cnt++;
+        }
+        out[i] = [sum[0]/cnt, sum[1]/cnt, sum[2]/cnt];
+      }
+      return out;
+    };
+    let smooth = smooth1D(samples, 3);
+
+    // mapear
+    let names = smooth.map(p => hsvMatch(p[0], p[1], p[2]));
+
+    // agrupar runs
+    let runs = [];
+    let cur = names[0], cnt=1;
+    for (let i=1;i<names.length;i++){
+      if (names[i] === cur) cnt++;
+      else { runs.push({name:cur, len:cnt}); cur=names[i]; cnt=1; }
+    }
+    runs.push({name:cur, len:cnt});
+
+    let minLen = Math.max(3, Math.floor(roiHSV.cols*0.01));
+    runs = runs.filter(r => r.len >= minLen);
+
+    let detected = runs.map(r=>r.name).filter(n=>n!=='desconocido');
+
+    if (detected.length >= 3){
+      let bands = detected.slice(0,6);
+      let valueStr = '';
+      if (bands.length === 3 || bands.length === 4){
+        let d1=colorToDigit(bands[0]), d2=colorToDigit(bands[1]), mult=colorToDigit(bands[2]);
+        if (d1!==null && d2!==null && mult!==null){
+          let base = d1*10 + d2;
+          let ohm = base * Math.pow(10, mult);
+          valueStr = formatOhm(ohm) + ' (bands: '+bands.join(', ')+')';
+        } else valueStr = 'No se mapearon dígitos (3/4 bandas)';
+      } else if (bands.length >=5){
+        let d1=colorToDigit(bands[0]), d2=colorToDigit(bands[1]), d3=colorToDigit(bands[2]), mult=colorToDigit(bands[3]);
+        if (d1!==null && d2!==null && d3!==null && mult!==null){
+          let base = d1*100 + d2*10 + d3;
+          let ohm = base * Math.pow(10, mult);
+          valueStr = formatOhm(ohm) + ' (bands: '+bands.join(', ')+')';
+        } else valueStr = 'No se mapearon dígitos (5 bandas)';
+      } else valueStr = 'Ambiguo: bandas = '+bands.join(',');
+      resultText = valueStr;
+    } else {
+      resultText = 'No se detectaron suficientes bandas';
+    }
+
+    roiHSV.delete(); roi.delete(); rotated.delete(); M.delete();
+  }
+
+  resultDiv.textContent = 'Resultado: ' + resultText;
+  cv.imshow(canvasOut, src);
+
+  // liberar
+  src.delete(); gray.delete(); edges.delete(); contours.delete(); hierarchy.delete(); original.delete();
+}
+
+/* ------------------------------
+  Fin
+   ------------------------------ */
+</script>
+</body>
+</html>
